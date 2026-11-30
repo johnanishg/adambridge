@@ -8,7 +8,7 @@ from .losses import causal_lm_loss
 from .optimizer import AdamBridge, LionBridge, OptiComputeAdamW
 from .precision import bytes_per_param
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "AdamBridge",

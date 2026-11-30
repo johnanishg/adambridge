@@ -65,14 +65,16 @@ class AdamBridge(torch.optim.Optimizer):
         params: iterable of parameters or parameter groups.
         lr, betas, eps, weight_decay: as in ``torch.optim.AdamW``.
         precision: moment storage: ``'fp32'``, ``'bf16'`` (alias
-            ``'bf16_moments'``) or ``'fp8'`` (alias ``'fp8_moments'``; E4M3 for
-            ``m``, E5M2 for ``sqrt(v)``, per-128-element scales).
+            ``'bf16_moments'``), ``'fp8'`` (alias ``'fp8_moments'``; E4M3 for
+            ``m``, E5M2 for ``sqrt(v)``, per-128-element scales) or ``'int4'``
+            (alias ``'int4_moments'``; 4-bit codes for ``m`` and ``sqrt(v)`` on
+            16 evenly spaced levels, per-128-element scales).
         master_precision: ``'fp32'`` (default) or ``'fp24'``: the master weights
             kept as the top 24 bits of their FP32 value (3 bytes per parameter
             instead of 4, relative precision 2^-16, updates rounded
             stochastically). FP32 CPU parameters are their own master either way.
         stochastic_rounding: round low-precision moments (and an FP24 master)
-            stochastically. Disabling it makes BF16/FP8 moments stall for
+            stochastically. Disabling it makes BF16/FP8/int4 moments stall for
             ``beta2`` near 1.
         backend: ``'auto'`` (native SIMD kernel when it can be built, else
             PyTorch), ``'native'`` or ``'torch'``.
@@ -635,6 +637,7 @@ class LionBridge(AdamBridge):
 
     Lion keeps one moment instead of two, so host state is 8 bytes per
     parameter with FP32 moments (AdamW: 12), 6 with BF16, about 5 with FP8,
+    about 4.5 with int4,
     and each update moves less memory. Lion needs a smaller learning rate than
     AdamW (typically 3-10x) and a correspondingly larger weight decay; its
     convergence relative to AdamW depends on the task.

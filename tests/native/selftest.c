@@ -166,6 +166,23 @@ typedef struct {
     int64_t nblocks;
 } tseg_t;
 
+static int blocked(int mvt) { return mvt == DT_FP8 || mvt == DT_Q4; }
+
+/* Bytes of one moment buffer for n elements (FP8 and Q4: whole blocks; Q4 packs two codes per byte). */
+static size_t moment_bytes(int mvt, int64_t n)
+{
+    const int64_t nb = (n + FP8_BLOCK - 1) / FP8_BLOCK;
+    if (mvt == DT_FP8) return (size_t)(nb * FP8_BLOCK);
+    if (mvt == DT_Q4) return (size_t)(nb * Q4_BLOCK / 2);
+    return (size_t)n * (mvt == DT_F32 ? 4 : 2);
+}
+
+/* Byte offset of element lo (a multiple of the block for FP8 and Q4). */
+static int64_t moment_offset(int mvt, int64_t lo)
+{
+    return mvt == DT_Q4 ? lo / 2 : lo * (mvt == DT_F32 ? 4 : (mvt == DT_BF16 ? 2 : 1));
+}
+
 static void make_segment_pt(tseg_t* t, int64_t n, int gt, int mvt, int ot, uint32_t seed, int pt)
 {
     adambridge_segment* s = &t->seg;
@@ -179,14 +196,13 @@ static void make_segment_pt(tseg_t* t, int64_t n, int gt, int mvt, int ot, uint3
     s->p = malloc((size_t)n * (pt == DT_F24 ? 2 : 4));
     s->p_lo = pt == DT_F24 ? (uint8_t*)malloc((size_t)n) : NULL;
     s->g = malloc((size_t)n * (gt == DT_F32 ? 4 : 2));
-    const size_t mb = mvt == DT_F32 ? 4 : (mvt == DT_BF16 ? 2 : 1);
-    const int64_t mlen = mvt == DT_FP8 ? t->nblocks * FP8_BLOCK : n;
-    s->m = calloc((size_t)mlen, mb);
-    s->v = calloc((size_t)mlen, mb);
-    if (mvt == DT_FP8) {
-        s->m_scale = (float*)malloc((size_t)t->nblocks * 4);
-        s->v_scale = (float*)malloc((size_t)t->nblocks * 4);
-        for (int64_t b = 0; b < t->nblocks; ++b) { s->m_scale[b] = 1.0f; s->v_scale[b] = 1.0f; }
+    s->m = calloc(moment_bytes(mvt, n), 1);
+    s->v = calloc(moment_bytes(mvt, n), 1);
+    if (blocked(mvt)) {  /* FP8: scale 1 (codes 0 are 0); Q4: scale 0 (an all-zero block) */
+        s->m_scale = (float*)calloc((size_t)t->nblocks, 4);
+        s->v_scale = (float*)calloc((size_t)t->nblocks, 4);
+        if (mvt == DT_FP8)
+            for (int64_t b = 0; b < t->nblocks; ++b) { s->m_scale[b] = 1.0f; s->v_scale[b] = 1.0f; }
     }
     s->out = ot ? malloc((size_t)n * (ot == DT_F32 ? 4 : 2)) : NULL;
     rs = seed;
@@ -221,14 +237,13 @@ static int master_same(const adambridge_segment* x, const adambridge_segment* y)
 static adambridge_segment chunk_of(const adambridge_segment* s, int64_t lo, int64_t hi)
 {
     adambridge_segment c = *s;
-    const size_t mb = s->mv_dtype == DT_F32 ? 4 : (s->mv_dtype == DT_BF16 ? 2 : 1);
     c.p = (char*)s->p + lo * (s->p_dtype == DT_F24 ? 2 : 4);
     c.p_lo = s->p_lo ? s->p_lo + lo : NULL;
     c.g = (const char*)s->g + lo * (s->g_dtype == DT_F32 ? 4 : 2);
-    c.m = (uint8_t*)s->m + lo * (int64_t)mb;
-    c.v = s->v ? (uint8_t*)s->v + lo * (int64_t)mb : NULL;
+    c.m = (uint8_t*)s->m + moment_offset(s->mv_dtype, lo);
+    c.v = s->v ? (uint8_t*)s->v + moment_offset(s->mv_dtype, lo) : NULL;
     c.out = s->out ? (char*)s->out + lo * (s->out_dtype == DT_F32 ? 4 : 2) : NULL;
-    if (s->mv_dtype == DT_FP8) {
+    if (blocked(s->mv_dtype)) {
         c.m_scale = s->m_scale + lo / FP8_BLOCK;
         c.v_scale = s->v_scale ? s->v_scale + lo / FP8_BLOCK : NULL;
     }
@@ -241,14 +256,14 @@ static void multi_case(int threads)
 {
     /* A mix of sizes (tiny, unaligned, larger than one piece) and dtypes. */
     const int64_t sizes[] = { 1, 37, 128, 1000, 70001, 300000 };
-    const int mvts[] = { DT_F32, DT_BF16, DT_FP8 };
-    enum { NS = 6 * 3 };
+    const int mvts[] = { DT_F32, DT_BF16, DT_FP8, DT_Q4 };
+    enum { NS = 6 * 4 };
     tseg_t a[NS], b[NS];
     adambridge_segment* pa[NS];
     adambridge_segment* pb[NS];
     adambridge_hparams hps[NS];
     int k = 0;
-    for (int mi = 0; mi < 3; ++mi)
+    for (int mi = 0; mi < 4; ++mi)
         for (int si = 0; si < 6; ++si, ++k) {
             const int gt = (k % 2) ? DT_BF16 : DT_F32;
             const int ot = (k % 3) == 0 ? DT_NONE : ((k % 3) == 1 ? DT_F32 : DT_BF16);
@@ -271,10 +286,9 @@ static void multi_case(int threads)
         const adambridge_segment* x = pa[i];
         const adambridge_segment* y = pb[i];
         const size_t n = (size_t)x->n;
-        const size_t mb = x->mv_dtype == DT_F32 ? 4 : (x->mv_dtype == DT_BF16 ? 2 : 1);
-        const size_t mlen = x->mv_dtype == DT_FP8 ? (size_t)a[i].nblocks * FP8_BLOCK : n;
-        int ok = master_same(x, y) && same_bytes(x->m, y->m, mlen * mb) && same_bytes(x->v, y->v, mlen * mb);
-        if (x->mv_dtype == DT_FP8)
+        const size_t mlen = moment_bytes(x->mv_dtype, x->n);
+        int ok = master_same(x, y) && same_bytes(x->m, y->m, mlen) && same_bytes(x->v, y->v, mlen);
+        if (blocked(x->mv_dtype))
             ok = ok && same_bytes(x->m_scale, y->m_scale, (size_t)a[i].nblocks * 4) && same_bytes(x->v_scale, y->v_scale, (size_t)a[i].nblocks * 4);
         if (x->out_dtype) ok = ok && same_bytes(x->out, y->out, n * (x->out_dtype == DT_F32 ? 4 : 2));
         if (!ok) { ++diff; printf("  segment %d (n=%lld, mv=%d) differs\n", i, (long long)n, x->mv_dtype); }
@@ -311,7 +325,6 @@ static void chunk_case(int mvt, int pt)
     adambridge_segment* pa = &a.seg;
     adambridge_segment chunks[3];
     adambridge_segment* pc[3];
-    const size_t mb = mvt == DT_F32 ? 4 : (mvt == DT_BF16 ? 2 : 1);
     for (int c = 0; c < 3; ++c) {
         chunks[c] = chunk_of(&b.seg, cuts[c], cuts[c + 1]);
         pc[c] = &chunks[c];
@@ -322,14 +335,14 @@ static void chunk_case(int mvt, int pt)
         CHECK(adambridge_multi_apply(NULL, &pa, &h, 1, 1) == 0, "chunk_case whole");
         CHECK(adambridge_multi_apply(NULL, pc, hs, 3, 1) == 0, "chunk_case chunks");
     }
-    const size_t mlen = mvt == DT_FP8 ? (size_t)a.nblocks * FP8_BLOCK : (size_t)n;
+    const size_t mlen = moment_bytes(mvt, n);
     int ok = master_same(&a.seg, &b.seg) && same_bytes(a.seg.out, b.seg.out, (size_t)n * 2)
-             && same_bytes(a.seg.m, b.seg.m, mlen * mb) && same_bytes(a.seg.v, b.seg.v, mlen * mb);
-    if (mvt == DT_FP8)
+             && same_bytes(a.seg.m, b.seg.m, mlen) && same_bytes(a.seg.v, b.seg.v, mlen);
+    if (blocked(mvt))
         ok = ok && same_bytes(a.seg.m_scale, b.seg.m_scale, (size_t)a.nblocks * 4)
                 && same_bytes(a.seg.v_scale, b.seg.v_scale, (size_t)a.nblocks * 4);
     CHECK(ok, "moments %d master %d: chunked update differs from the whole-tensor update", mvt, pt);
-    chunks[1].offset = mvt == DT_FP8 ? 100 : -1;            /* misaligned / negative: rejected */
+    chunks[1].offset = blocked(mvt) ? 100 : -1;            /* misaligned / negative: rejected */
     CHECK(adambridge_multi_apply(NULL, &pc[1], hs, 1, 1) == -11, "moments %d: bad offset accepted", mvt);
     free_segment(&a);
     free_segment(&b);
@@ -491,12 +504,12 @@ static int fp8_block_avx2_checks(void)
 
 /* FP8 through each SIMD level vs scalar: same codes for the overwhelming
  * majority (FMA can move a pre-rounding value across a rounding boundary). */
-static void fp8_simd_case(int level)
+static void fp8_simd_case(int level, int mvt)
 {
     tseg_t a, b;
     const int64_t n = 50000;
-    make_segment(&a, n, DT_BF16, DT_FP8, DT_BF16, 5);
-    make_segment(&b, n, DT_BF16, DT_FP8, DT_BF16, 5);
+    make_segment(&a, n, DT_BF16, mvt, DT_BF16, 5);
+    make_segment(&b, n, DT_BF16, mvt, DT_BF16, 5);
     adambridge_segment* pa = &a.seg;
     adambridge_segment* pb = &b.seg;
     adambridge_hparams h = test_hparams(1);
@@ -505,17 +518,117 @@ static void fp8_simd_case(int level)
     const int actual = adambridge_set_simd_level(level);
     for (int step = 0; step < 3; ++step) adambridge_multi_apply(NULL, &pb, &h, 1, 1);
     adambridge_set_simd_level(-1);
+    const int64_t nbytes = (int64_t)moment_bytes(mvt, n);
     int64_t same_m = 0, same_v = 0;
-    for (int64_t i = 0; i < n; ++i) {
+    for (int64_t i = 0; i < nbytes; ++i) {
         same_m += ((uint8_t*)pa->m)[i] == ((uint8_t*)pb->m)[i];
         same_v += ((uint8_t*)pa->v)[i] == ((uint8_t*)pb->v)[i];
     }
     double ep = max_rel(pb->p, pa->p, 1, n);
-    CHECK(ep < 1e-5 && same_m > n * 0.99 && same_v > n * 0.99,
-          "fp8 level=%d: p=%.2e, m codes equal %.4f, v codes equal %.4f", actual, ep, (double)same_m / n, (double)same_v / n);
+    CHECK(ep < 1e-5 && same_m > nbytes * 0.99 && same_v > nbytes * 0.99,
+          "%s level=%d: p=%.2e, m bytes equal %.4f, v bytes equal %.4f", mvt == DT_Q4 ? "int4" : "fp8", actual, ep,
+          (double)same_m / nbytes, (double)same_v / nbytes);
     free_segment(&a);
     free_segment(&b);
 }
+
+/* The 4-bit codec: (a) nearest picks the closer of the two levels around the value (brute force); (b) stochastic
+ * rounding is unbiased between them; (c) values past the table clamp to its ends, NaN to the lowest level;
+ * (d) an all-zero block keeps scale 0 and decodes to exactly 0; (e) malformed tables are refused. */
+static void q4_codec_checks(void)
+{
+    int bad = 0;
+    rs = 777;
+    for (int t = 0; t < 2; ++t) {
+        const float* lv = g_q4_lv[t];
+        const float istep = g_q4_istep[t];
+        for (int i = 0; i < 100000; ++i) {
+            const float y = (t == 0 ? frand() : fabsf(frand())) * 1.1f;  /* a little past the table too */
+            const uint32_t c = q4_encode(y, lv, istep, 0, 0);
+            const float yc = y < lv[0] ? lv[0] : (y > lv[15] ? lv[15] : y);
+            float best = INFINITY;
+            for (int j = 0; j < 16; ++j) best = fabsf(lv[j] - yc) < best ? fabsf(lv[j] - yc) : best;
+            if (c > 15 || fabsf(lv[c] - yc) > best + 1e-6f) ++bad;
+        }
+        for (int i = 0; i < 40; ++i) {
+            const float y = lv[0] + (lv[15] - lv[0]) * ((float)i + 0.37f) / 40.0f;
+            double sum = 0.0;
+            const int draws = 20000;
+            for (int d = 0; d < draws; ++d)
+                sum += lv[q4_encode(y, lv, istep, 1, hash32((uint32_t)d * 2654435761u + (uint32_t)i))];
+            if (fabs(sum / draws - y) > 0.01) ++bad;
+        }
+        bad += q4_encode(NAN, lv, istep, 0, 0) != 0 || q4_encode(-5.0f, lv, istep, 1, 123) != 0;
+        bad += q4_encode(5.0f, lv, istep, 1, 0xffffffffu) != 15 || q4_encode(lv[15], lv, istep, 1, 0) > 15;
+        for (int j = 0; j < 16; ++j)   /* every level encodes to itself (nearest) */
+            bad += q4_encode(lv[j], lv, istep, 0, 0) != (uint32_t)j;
+    }
+    CHECK(bad == 0, "int4 codec: %d mismatches", bad);
+
+    AX_ALIGN64 float zero[Q4_BLOCK] = { 0 };
+    float back[Q4_BLOCK];
+    uint8_t q[Q4_BLOCK / 2];
+    float am = -1.0f, au = -1.0f, vt[Q4_BLOCK] = { 0 };
+    fp8_absmax_block(zero, vt, Q4_BLOCK, &am, &au);
+    q4_encode_block(zero, am, g_q4_lv[0], g_q4_istep[0], 1, 0, 99, q, Q4_BLOCK);
+    q4_decode_block(q, g_q4_lv[0], am, 0, back, Q4_BLOCK);
+    int nonzero = am != 0.0f;
+    for (int k = 0; k < Q4_BLOCK; ++k) nonzero += back[k] != 0.0f;
+    CHECK(nonzero == 0, "int4: an all-zero block does not decode to 0");
+
+    float lvm[16], uneven[16];
+    memcpy(lvm, g_q4_lv[0], sizeof lvm);
+    memcpy(uneven, lvm, sizeof uneven);
+    uneven[3] = uneven[4];
+    CHECK(adambridge_set_int4_tables(uneven, g_q4_lv[1]) == -1, "int4: uneven levels accepted");
+    CHECK(adambridge_set_int4_tables(g_q4_lv[1], lvm) == -1, "int4: v levels below 0 accepted");
+    CHECK(adambridge_set_int4_tables(NULL, g_q4_lv[1]) == -1, "int4: NULL levels accepted");
+    CHECK(memcmp(lvm, g_q4_lv[0], sizeof lvm) == 0, "int4: a refused table changed the active one");
+}
+
+/* The AVX2 int4 block steps (decode, encode) against the generic loops, bit for bit: every code, NaN and
+ * out-of-range values, both rounding modes, a zero scale, partial blocks and the zeroed padding. */
+#if defined(ADAMBRIDGE_X86)
+static int q4_block_avx2_checks(void)
+{
+    const int sizes[] = { Q4_BLOCK, Q4_BLOCK - 1, 37, 8, 1 };
+    int bad = 0, blocks = 0;
+    rs = 9191;
+    for (int round = 0; round < 400; ++round) {
+        const int nb = sizes[round % 5];
+        for (int t = 0; t < 2; ++t) {
+            AX_ALIGN64 float x[Q4_BLOCK], y1[Q4_BLOCK], y2[Q4_BLOCK];
+            uint8_t q1[Q4_BLOCK / 2], q2[Q4_BLOCK / 2];
+            for (int k = 0; k < Q4_BLOCK / 2; ++k) q1[k] = (uint8_t)(round * 131 + k * 7);
+            const float s = ldexpf(1.0f + 0.5f * frand(), round % 30 - 20);
+            q4_decode_block(q1, g_q4_lv[t], s, t, y1, nb);
+            q4_decode_block_avx2(q1, g_q4_lv[t], s, t, y2, nb);
+            for (int k = 0; k < nb; ++k) bad += !same_bits(y1[k], y2[k]);
+
+            float am = 0.0f;
+            for (int k = 0; k < nb; ++k) {
+                x[k] = (k % 17 == 4) ? (k % 2 ? NAN : -3.0f)
+                                     : (t ? fabsf(frand()) : frand()) * ldexpf(1.0f, (int)(fabsf(frand()) * 20) - 10);
+                am = fabsf(x[k]) > am ? fabsf(x[k]) : am;
+            }
+            for (int sr = 0; sr <= 1; ++sr) {
+                const float scales[] = { am, am * 0.5f, 0.0f };   /* exact, values past the table, zero scale */
+                for (int si = 0; si < 3; ++si) {
+                    memset(q1, 0xAB, sizeof q1);
+                    memset(q2, 0xCD, sizeof q2);
+                    const uint32_t idx0 = (uint32_t)round * 1000003u, seed = 0x5151u + (uint32_t)round;
+                    q4_encode_block(x, scales[si], g_q4_lv[t], g_q4_istep[t], sr, idx0, seed, q1, nb);
+                    q4_encode_block_avx2(x, scales[si], g_q4_lv[t], g_q4_istep[t], sr, idx0, seed, q2, nb);
+                    bad += memcmp(q1, q2, sizeof q1) != 0;
+                }
+            }
+        }
+        ++blocks;
+    }
+    CHECK(bad == 0, "int4 AVX2 block steps: %d mismatches vs the generic loops", bad);
+    return blocks;
+}
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* 4. Lion                                                                   */
@@ -535,10 +648,8 @@ static int lion_same(const tseg_t* a, const tseg_t* b)
     const adambridge_segment* x = &a->seg;
     const adambridge_segment* y = &b->seg;
     const size_t n = (size_t)x->n;
-    const size_t mb = x->mv_dtype == DT_F32 ? 4 : (x->mv_dtype == DT_BF16 ? 2 : 1);
-    const size_t mlen = x->mv_dtype == DT_FP8 ? (size_t)a->nblocks * FP8_BLOCK : n;
-    int ok = master_same(x, y) && same_bytes(x->m, y->m, mlen * mb);
-    if (x->mv_dtype == DT_FP8) ok = ok && same_bytes(x->m_scale, y->m_scale, (size_t)a->nblocks * 4);
+    int ok = master_same(x, y) && same_bytes(x->m, y->m, moment_bytes(x->mv_dtype, x->n));
+    if (blocked(x->mv_dtype)) ok = ok && same_bytes(x->m_scale, y->m_scale, (size_t)a->nblocks * 4);
     if (x->out_dtype) ok = ok && same_bytes(x->out, y->out, n * (x->out_dtype == DT_F32 ? 4 : 2));
     return ok;
 }
@@ -576,12 +687,14 @@ static int lion_simd_case(int level)
     const int64_t sizes[] = { 1, 37, 100003 };
     const int pts[] = { DT_F32, DT_F24 };
     int cases = 0;
+    const int mvts[] = { DT_F32, DT_BF16, DT_FP8, DT_Q4 };
     for (int gt = DT_F32; gt <= DT_BF16; ++gt)
-        for (int mvt = DT_F32; mvt <= DT_FP8; ++mvt)
+        for (int mi = 0; mi < 4; ++mi)
             for (int ot = DT_NONE; ot <= DT_BF16; ++ot)
                 for (int pi = 0; pi < 2; ++pi)
-                    for (int sr = 0; sr <= (mvt != DT_F32 || pts[pi] == DT_F24); ++sr)
+                    for (int sr = 0; sr <= (mvts[mi] != DT_F32 || pts[pi] == DT_F24); ++sr)
                         for (int si = 0; si < 3; ++si, ++cases) {
+                            const int mvt = mvts[mi];
                             tseg_t a, b;
                             lion_segment(&a, sizes[si], gt, mvt, ot, 31);
                             lion_segment(&b, sizes[si], gt, mvt, ot, 31);
@@ -619,7 +732,7 @@ static void lion_multi_case(int threads)
     adambridge_segment* pb[NS];
     adambridge_hparams hps[NS];
     for (int k = 0; k < NS; ++k) {
-        const int mvt = DT_F32 + k % 3;
+        const int mvt = k == 5 ? DT_Q4 : DT_F32 + k % 3;
         if (k == 4) {   /* an AdamW segment in the same batch */
             make_segment(&a[k], sizes[k], DT_BF16, mvt, DT_BF16, 50u + (uint32_t)k);
             make_segment(&b[k], sizes[k], DT_BF16, mvt, DT_BF16, 50u + (uint32_t)k);
@@ -640,15 +753,16 @@ static void lion_multi_case(int threads)
     adambridge_pool_destroy(pool);
     int diff = 0;
     for (int k = 0; k < NS; ++k) {
-        const size_t vbytes = (size_t)(a[k].seg.mv_dtype == DT_FP8 ? a[k].nblocks * FP8_BLOCK : a[k].seg.n)
-                              * (a[k].seg.mv_dtype == DT_F32 ? 4 : (a[k].seg.mv_dtype == DT_BF16 ? 2 : 1));
+        const size_t vbytes = moment_bytes(a[k].seg.mv_dtype, a[k].seg.n);
         diff += !(lion_same(&a[k], &b[k]) && (a[k].seg.v == NULL || same_bytes(a[k].seg.v, b[k].seg.v, vbytes)));
     }
     CHECK(diff == 0, "lion threads=%d: %d segments differ from the single-threaded result", threads, diff);
     for (int k = 0; k < NS; ++k) { free_segment(&a[k]); free_segment(&b[k]); }
 
     /* chunks of one tensor at 128-aligned offsets == the whole tensor */
-    for (int mvt = DT_F32; mvt <= DT_FP8; ++mvt) {
+    const int lion_mvts[] = { DT_F32, DT_BF16, DT_FP8, DT_Q4 };
+    for (int mi = 0; mi < 4; ++mi) {
+        const int mvt = lion_mvts[mi];
         tseg_t w, c;
         const int64_t n = 300001, cuts[] = { 0, 65536, 131072 + 4096, n };
         lion_segment(&w, n, DT_BF16, mvt, DT_BF16, 7);
@@ -709,8 +823,17 @@ int main(void)
     if (det == SIMD_AVX2 || det == SIMD_AVX512)
         printf("fp8 AVX2 block steps == generic loops, bitwise: %d blocks\n", fp8_block_avx2_checks());
 #endif
-    for (int li = 1; li < nlev; ++li) fp8_simd_case(levels[li]);
+    for (int li = 1; li < nlev; ++li) fp8_simd_case(levels[li], DT_FP8);
     printf("fp8 simd vs scalar: %d SIMD level%s\n", nlev - 1, nlev - 1 == 1 ? "" : "s");
+
+    q4_codec_checks();
+    printf("int4 codec: nearest vs brute force, stochastic rounding unbiased, zero blocks, table checks\n");
+#if defined(ADAMBRIDGE_X86)
+    if (det == SIMD_AVX2 || det == SIMD_AVX512)
+        printf("int4 AVX2 block steps == generic loops, bitwise: %d blocks\n", q4_block_avx2_checks());
+#endif
+    for (int li = 1; li < nlev; ++li) fp8_simd_case(levels[li], DT_Q4);
+    printf("int4 simd vs scalar: %d SIMD level%s\n", nlev - 1, nlev - 1 == 1 ? "" : "s");
 
     const int thread_counts[] = { 2, 3, 8 };
     for (int i = 0; i < 3; ++i) multi_case(thread_counts[i]);
@@ -719,8 +842,9 @@ int main(void)
     fresh_pool_case();
     printf("pools used right after creation: 300\n");
 
-    for (int mvt = DT_F32; mvt <= DT_FP8; ++mvt) { chunk_case(mvt, DT_F32); chunk_case(mvt, DT_F24); }
-    printf("chunked updates (segment offsets): fp32, bf16, fp8 moments, with fp32 and fp24 masters\n");
+    const int chunk_mvts[] = { DT_F32, DT_BF16, DT_FP8, DT_Q4 };
+    for (int mi = 0; mi < 4; ++mi) { chunk_case(chunk_mvts[mi], DT_F32); chunk_case(chunk_mvts[mi], DT_F24); }
+    printf("chunked updates (segment offsets): fp32, bf16, fp8, int4 moments, with fp32 and fp24 masters\n");
 
     f24_case(nlev, levels);
     printf("fp24 master: nearest-even vs brute force, SR unbiased, step vs fp32 master, simd vs scalar, rejects\n");
@@ -729,7 +853,7 @@ int main(void)
     int lion_cases = 0;
     for (int li = 1; li < nlev; ++li) lion_cases += lion_simd_case(levels[li]);
     for (int i = 0; i < 3; ++i) lion_multi_case(thread_counts[i]);
-    printf("lion: formula, simd == scalar bitwise (%d cases), threads 2/3/8, chunks, fp32/bf16/fp8 m\n", lion_cases);
+    printf("lion: formula, simd == scalar bitwise (%d cases), threads 2/3/8, chunks, fp32/bf16/fp8/int4 m\n", lion_cases);
 
     printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
     return failures != 0;

@@ -40,13 +40,13 @@ __all__ = ["NativeKernels", "Group", "Segment", "load", "build", "available", "S
 
 log = logging.getLogger("adambridge.native")
 
-ABI_VERSION = 5
+ABI_VERSION = 6
 SOURCE = Path(__file__).with_name("csrc") / "adambridge_kernels.c"
 SIMD_NAMES = {0: "scalar", 1: "avx2", 2: "avx512", 3: "neon"}
 
-DT_NONE, DT_F32, DT_BF16, DT_FP8, DT_F24 = 0, 1, 2, 3, 4
+DT_NONE, DT_F32, DT_BF16, DT_FP8, DT_F24, DT_Q4 = 0, 1, 2, 3, 4, 5
 _DTYPE_CODES = {torch.float32: DT_F32, torch.bfloat16: DT_BF16}
-MOMENT_CODES = {"fp32": DT_F32, "bf16": DT_BF16, "fp8": DT_FP8}
+MOMENT_CODES = {"fp32": DT_F32, "bf16": DT_BF16, "fp8": DT_FP8, "int4": DT_Q4}
 MASTER_CODES = {"fp32": DT_F32, "fp24": DT_F24}
 ALGORITHMS = {"adamw": 0, "lion": 1}
 
@@ -309,6 +309,14 @@ class NativeKernels:
         lib.adambridge_multi_step.argtypes = [ctypes.c_void_p, seg_array, ctypes.c_int32, ctypes.c_int32]
         lib.adambridge_multi_apply.restype = ctypes.c_int
         lib.adambridge_multi_apply.argtypes = [ctypes.c_void_p, seg_array, ctypes.POINTER(_HParams), ctypes.c_int32, ctypes.c_int32]
+        fptr = ctypes.POINTER(ctypes.c_float)
+        lib.adambridge_set_int4_tables.restype = ctypes.c_int
+        lib.adambridge_set_int4_tables.argtypes = [fptr, fptr]
+        from .precision import INT4_LEVELS  # the kernel uses Python's levels, so both make the same decisions
+
+        levels = [INT4_LEVELS[role][0].contiguous() for role in ("m", "v")]
+        if lib.adambridge_set_int4_tables(*(ctypes.cast(t.data_ptr(), fptr) for t in levels)) != 0:
+            raise BuildError("the int4 levels were rejected by the native library")
         self._lib = lib
 
     @property

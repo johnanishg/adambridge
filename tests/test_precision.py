@@ -8,11 +8,14 @@ from adambridge.kernels import mix_seed
 def test_aliases_and_bytes():
     assert P.canonical_precision("bf16_moments") == "bf16"
     assert P.canonical_precision("FP8_MOMENTS") == "fp8"
+    assert P.canonical_precision("INT4_moments") == "int4"
     with pytest.raises(ValueError):
-        P.canonical_precision("int4")
+        P.canonical_precision("int3")
     assert P.bytes_per_param("fp32") == 12
     assert P.bytes_per_param("bf16") == 8
     assert P.bytes_per_param("fp8") == pytest.approx(6.0625)
+    assert P.bytes_per_param("int4") == pytest.approx(5.0625)
+    assert P.bytes_per_param("int4", master="fp24") == pytest.approx(4.0625)
 
 
 def test_master_precision_aliases_and_bytes():

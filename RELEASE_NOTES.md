@@ -1,4 +1,4 @@
-# adambridge v0.2.0
+# adambridge v0.3.0
 
 **adambridge**: AdamW for PyTorch with the optimizer state offloaded
 to host RAM and updated by fused SIMD kernels on the CPU, overlapped with the GPU backward
@@ -13,7 +13,7 @@ pip install adambridge
 import adambridge
 
 opt = adambridge.AdamBridge(model.parameters(), lr=1e-4, weight_decay=0.01,
-                            precision="bf16_moments")   # 'fp32' | 'bf16' | 'fp8'
+                            precision="bf16_moments")   # 'fp32' | 'bf16' | 'fp8' | 'int4'
 opt.attach_hooks(model)                                 # layer-wise async updates
 
 for x, y in loader:
@@ -24,6 +24,65 @@ for x, y in loader:
 
 Without `attach_hooks`, `AdamBridge` is a drop-in optimizer (`backward(); step(); zero_grad()`),
 and works with LR schedulers and `clip_grad_norm_`. `adambridge.OptiComputeAdamW` is an alias.
+
+## What's new in 0.3.0
+
+The headline: **4-bit optimizer moments at reference quality.** `precision="int4"` with
+`master_precision="fp24"` keeps the whole optimizer state in ~4.06 host bytes per parameter (FP32 AdamW: 12),
+ties the reference at 0.5B, 1.5B and 3B, and raises the largest model this 24 GB laptop trains from 8.02B to
+9.56B parameters. Measured by the `adambridge-lab` arena (report 2026-11-30 11:10) on an RTX 5090 Laptop GPU with
+43 GiB of host memory under WSL 2, against DeepSpeed 0.19.9, torchao 0.18.0, bitsandbytes 0.50.2 and all-GPU
+PyTorch; the README has the tables.
+
+| | 0.3.0 result (lab report 2026-11-30 11:10) |
+|---|---|
+| Largest model trained here | 9.56B parameters with int4 moments (stopped by GPU memory), vs 8.02B with FP8 and 2.08B for the next library |
+| int4 quality vs the reference | Δ final validation loss −0.0013 / −0.0007 / −0.0005 at 0.5B / 1.5B / 3B (ties: within ±0.0020 / ±0.0020 / ±0.0033) |
+| Qwen2.5-7B with int4 instead of FP8 moments | 30.9 instead of 38.0 GiB host memory, 1,157 instead of 1,181 tokens/s |
+| Qwen2.5-0.5B / 1.5B vs DeepSpeed's best | +163% / +151% tokens/s at the same quality |
+| Qwen2.5-3B and 7B | only adambridge trains them |
+
+New:
+
+* **`precision="int4"`** (alias `"int4_moments"`), for `AdamBridge` and `LionBridge`:
+  * Two 4-bit codes per byte and one FP32 scale (the absmax) per 128 elements.
+  * `m` sits on 16 evenly spaced levels from −1 to 1 times the scale, and `sqrt(v)` on 1/16 … 1 of it.
+  * Neither table has a zero level. A small `sqrt(v)` therefore rounds up to the lowest level, which shrinks its
+    step, instead of down to 0, which would turn the step into `m/eps` (the 4-bit failure described by Li et al.,
+    2023). An all-zero block keeps scale 0 and decodes to exactly 0.
+  * Writes round stochastically from the same random stream as FP8, so the PyTorch and native paths encode the
+    same value to the same code.
+  * Fused into the AdamW and Lion kernels on every SIMD path (AVX2, AVX-512, NEON, scalar). Evenly spaced levels
+    let the kernel compute a code instead of searching a table: an update over 64M parameters takes 12.9 ms on 24
+    threads, against 14.1 ms with FP8 and 17.0 ms with BF16 moments.
+  * Host state is ~5.06 bytes per parameter with an FP32 master and ~4.06 with FP24; Lion's is ~4.53 and ~3.53.
+  * Checkpoints store the codes, the scales and the level tables, and load into, or from, any other moment
+    precision.
+  * The auto-tuner can step down to int4 when `min_precision="int4"` (the default floor is still `bf16`).
+* **Measured: where the step time goes.**
+  * The arena now times each step's forward and backward pass and the optimizer step separately.
+  * In the fastest configuration that updates on the CPU at reference quality, the optimizer step takes at most
+    4.5% of a step at any size, and 0.5% at 7B, where 1.8 s of CPU updates run behind a 3.45 s forward and backward
+    pass.
+  * So moving the update elsewhere, such as to an integrated GPU or onto zero-copy transfers, could not make
+    training more than ~5% faster here, which is why 0.3.0 doesn't attempt it.
+
+Upgrading from 0.2.0: no API is removed or changed, and 0.2.0 checkpoints load. The native kernel's interface
+changed (ABI 6), so it is recompiled once on first use.
+
+Known limitations of int4:
+* 4-bit moments track FP32 moments less closely than FP8. In the unit tests their RMS drift is about a quarter of
+  the moments' movement, against a tenth for FP8. The arena shows no quality loss at 0.5B–3B, but on a new task,
+  compare a short run's validation loss against FP8 moments.
+* At 0.5B, int4 runs at 7% lower throughput than FP8 moments; from 1.5B up the two are within 2% of each other.
+
+Verified: 219 tests pass on Linux with CUDA, 210 (3 skipped) on Windows with CUDA. The C self-test passes with
+gcc and clang (`zig cc`) with no warnings, under ASan + UBSan and TSan, and as an ARM (NEON) build under QEMU
+emulation. The AVX-512 path, int4 included, has still never been executed (see *Limitations* in the README).
+
+---
+
+# Earlier releases
 
 ## What's new in 0.2.0
 
@@ -75,10 +134,6 @@ changed (ABI 5), so it is recompiled once on first use.
 Verified: 195 tests pass on Linux with CUDA, 186 on Windows; the C self-test passes under ASan + UBSan and TSan,
 and as an ARM (NEON) build under QEMU emulation. The AVX-512 path has still never been executed (see *Known
 limitations* in the README).
-
----
-
-# Earlier releases
 
 ## What's new in 0.1.2
 

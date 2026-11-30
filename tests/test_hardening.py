@@ -64,7 +64,7 @@ def test_checkpoint_string_indices_still_load():
 def test_moment_store_state_is_validated():
     n = 300
     with pytest.raises(ValueError, match="precision"):
-        store_from_state_dict({"precision": "int4", "data": torch.zeros(n)}, n, "m")
+        store_from_state_dict({"precision": "int3", "data": torch.zeros(n)}, n, "m")
     with pytest.raises(ValueError, match="elements"):
         store_from_state_dict({"precision": "fp32", "data": torch.zeros(n - 1)}, n, "m")
     fp8 = make_store("fp8", n, "m").state_dict()
@@ -75,6 +75,19 @@ def test_moment_store_state_is_validated():
         store_from_state_dict({**fp8, "role": "w"}, n, "m")
     with pytest.raises(ValueError, match="elements"):
         store_from_state_dict({**fp8, "scale": torch.ones(1)}, n, "m")
+    int4 = make_store("int4", n, "v").state_dict()
+    for block in (0, 127, 2.5, True):  # an odd block cannot be packed two codes per byte
+        with pytest.raises(ValueError, match="block"):
+            store_from_state_dict({**int4, "block": block}, n, "v")
+    with pytest.raises(ValueError, match="role"):
+        store_from_state_dict({**int4, "role": "w"}, n, "v")
+    with pytest.raises(ValueError, match="elements"):
+        store_from_state_dict({**int4, "q": torch.zeros(10, dtype=torch.uint8)}, n, "v")
+    with pytest.raises(ValueError, match="uint8"):
+        store_from_state_dict({**int4, "q": int4["q"].to(torch.int16)}, n, "v")
+    for levels in (None, torch.zeros(16), torch.arange(15.0), torch.full((16,), float("nan"))):
+        with pytest.raises(ValueError, match="level table"):
+            store_from_state_dict({**int4, "levels": levels}, n, "v")
 
 
 def test_fp8_store_saved_under_the_other_role_is_converted():

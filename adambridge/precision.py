@@ -9,6 +9,7 @@ precision   first moment m     second moment v       bytes / param*
 fp32        FP32               FP32                  12
 bf16        BF16               BF16                  8
 fp8         E4M3 + block scale E5M2 + block scale    ~6.06
+int4        4-bit + block sc.  4-bit + block scale   ~5.06
 ==========  =================  ====================  ===============
 
 \\* with an FP32 master weight; excluding gradient and write-back buffers.
@@ -45,6 +46,8 @@ __all__ = [
     "BF16Store",
     "FP8Store",
     "FP24Store",
+    "Int4Store",
+    "INT4_LEVELS",
     "make_store",
     "make_master",
     "store_from_state_dict",
@@ -69,8 +72,10 @@ _ALIASES = {
     "bfloat16": "bf16",
     "fp8": "fp8",
     "fp8_moments": "fp8",
+    "int4": "int4",
+    "int4_moments": "int4",
 }
-PRECISIONS = ("fp32", "bf16", "fp8")
+PRECISIONS = ("fp32", "bf16", "fp8", "int4")
 _MASTER_ALIASES = {"fp32": "fp32", "float32": "fp32", "fp24": "fp24", "float24": "fp24"}
 MASTER_PRECISIONS = ("fp32", "fp24")
 
@@ -104,7 +109,7 @@ def bytes_per_param(precision: str, moments: int = 2, master: str = "fp32") -> f
     """Host bytes per parameter for the master weight + ``moments`` moment vectors
     (AdamW: 2; Lion: 1, its single moment stored like AdamW's first)."""
     precision = canonical_precision(precision)
-    moment = {"fp32": 4.0, "bf16": 2.0, "fp8": 1.0 + 4.0 / FP8_BLOCK}[precision]
+    moment = {"fp32": 4.0, "bf16": 2.0, "fp8": 1.0 + 4.0 / FP8_BLOCK, "int4": 0.5 + 4.0 / FP8_BLOCK}[precision]
     return {"fp32": 4.0, "fp24": 3.0}[canonical_master_precision(master)] + moments * moment
 
 
@@ -480,13 +485,140 @@ class FP24Store(MomentStore):
         return {"precision": "fp24", "hi": self.hi, "lo": self.lo}
 
 
+# --------------------------------------------------------------------------
+# 4-bit moments
+# --------------------------------------------------------------------------
+
+def _int4_levels(role: str) -> torch.Tensor:
+    """16 evenly spaced levels ending at 1: m on (2k - 15) / 15 (-1 .. 1), sqrt(v) on (k + 1) / 16 (1/16 .. 1).
+    Neither has a zero level: an all-zero block is stored with scale 0 (it decodes to exactly 0), and a zero
+    element in a block with others rounds stochastically between the two levels around 0 (m, unbiased) or up to
+    the lowest level (sqrt(v): the step gets smaller, never larger). Even spacing lets the encoder compute the
+    level index directly. (On a noise-gradient proxy these beat geometric spacings for both moments: 2026-11-13.)"""
+    values = [(2 * k - 15) / 15 for k in range(16)] if role == "m" else [(k + 1) / 16 for k in range(16)]
+    return torch.tensor(values, dtype=torch.float32)
+
+
+def _int4_tables() -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """role -> (levels, 1 / step) in float32, the numbers the native kernel is given (and computes) too."""
+    out = {}
+    for role in ("m", "v"):
+        levels = _int4_levels(role)
+        out[role] = (levels, torch.tensor(1.0, dtype=torch.float32) / (levels[1] - levels[0]))
+    return out
+
+
+INT4_LEVELS = _int4_tables()
+_TWO_POW_M24 = 2.0 ** -24
+
+
+def _int4_encode(y: torch.Tensor, role: str, seed: int | None, offset: int) -> torch.Tensor:
+    """Codes (int64, 0..15) for normalised FP32 ``y``, exactly as the native kernel's q4_encode: clamp to the
+    levels, t = (y - L0) / step, then level floor(t) + 1 with probability t - floor(t)."""
+    levels, istep = INT4_LEVELS[role]
+    lo_level, hi_level = levels[0], levels[15]
+    y = torch.where(y > lo_level, y, lo_level)  # NaN -> the lowest level
+    y = torch.where(y < hi_level, y, hi_level)
+    t = (y - lo_level).mul_(istep)  # >= 0
+    idx = t.long().clamp_(max=14)    # floor; t = 15 is level 14 plus a full step
+    frac = t.sub_(idx.float())
+    if seed is None:
+        up = frac >= 0.5
+    else:
+        u = random_bits(offset, y.numel(), seed).bitwise_right_shift_(8).bitwise_and_(0xFFFFFF).float()
+        up = u.mul_(_TWO_POW_M24) < frac
+    return idx.add_(up)
+
+
+class Int4Store(MomentStore):
+    """4-bit codes into 16 evenly spaced levels (``INT4_LEVELS``), two per byte (element ``2k`` in the low nibble), with
+    one FP32 scale per ``block`` elements: the block's absmax, so its largest element sits on the table's end
+    level; 0 for an all-zero block, which decodes to exactly 0.
+
+    As with FP8, the second moment is stored as ``sqrt(v)``, whose table has no zero: a ``sqrt(v)`` far below
+    its block's largest rounds up to the lowest level, which shortens that element's step instead of blowing it
+    up (the "zero-point problem" of 4-bit second moments, Li et al., 2023). Writes round stochastically between
+    the two levels around each value, with the same random stream as the native kernel.
+    """
+
+    precision = "int4"
+
+    def __init__(self, numel: int, role: str, init: torch.Tensor | None = None, block: int = FP8_BLOCK):
+        super().__init__(numel)
+        if role not in ("m", "v"):
+            raise ValueError(f"role must be 'm' or 'v', got {role!r}")
+        if block % 2:
+            raise ValueError(f"the int4 block size must be even, got {block}")
+        self.role = role
+        self.block = block
+        self.sqrt_domain = role == "v"
+        nblocks = max(1, math.ceil(numel / block))
+        self.q = torch.zeros(nblocks * block // 2, dtype=torch.uint8)
+        self.scale = torch.zeros(nblocks, dtype=torch.float32)  # all zero: decodes to 0
+        if init is not None:
+            self.write(0, numel, init.reshape(-1).float().clone())
+
+    @property
+    def chunk_alignment(self):
+        return self.block
+
+    def _codes(self, b0: int, b1: int) -> torch.Tensor:
+        packed = self.q[b0 * self.block // 2 : b1 * self.block // 2]
+        return torch.stack((packed.bitwise_and(15), packed.bitwise_right_shift(4)), dim=1).view(-1).long()
+
+    def read(self, lo, hi):
+        b0, b1 = lo // self.block, math.ceil(hi / self.block)
+        x = INT4_LEVELS[self.role][0][self._codes(b0, b1)].view(-1, self.block)
+        x.mul_(self.scale[b0:b1, None])
+        if self.sqrt_domain:
+            x.square_()
+        return x.view(-1)[: hi - lo]
+
+    def write(self, lo, hi, x, seed=None):
+        n = hi - lo
+        b0, b1 = lo // self.block, math.ceil(hi / self.block)
+        if self.sqrt_domain:
+            x = x.clamp_(min=0).sqrt_()
+        padded = (b1 - b0) * self.block
+        if padded != n:
+            x = torch.nn.functional.pad(x, (0, padded - n))
+        xb = x.view(-1, self.block)
+        amax = xb.abs().amax(dim=1)
+        xb.div_(torch.where(amax > 0, amax, torch.ones_like(amax))[:, None])
+        codes = _int4_encode(xb.view(-1), self.role, seed, b0 * self.block)
+        if padded != n:
+            codes[n:] = 0  # as the native kernel: padding codes are 0
+        codes = codes.to(torch.uint8).view(-1, 2)
+        self.q[b0 * self.block // 2 : b1 * self.block // 2].copy_(
+            codes[:, 0].bitwise_or(codes[:, 1].bitwise_left_shift(4)))
+        self.scale[b0:b1].copy_(amax)
+
+    def to_fp32(self):
+        return self.read(0, self.numel).clone()
+
+    @property
+    def nbytes(self):
+        return self.q.nbytes + self.scale.nbytes
+
+    @property
+    def native_buffers(self):
+        # The native kernel implements the 128-element block layout only.
+        return (self.q, self.scale) if self.block == FP8_BLOCK else None
+
+    def state_dict(self):
+        return {"precision": "int4", "role": self.role, "block": self.block, "q": self.q, "scale": self.scale,
+                "levels": INT4_LEVELS[self.role][0].clone()}
+
+
 def make_store(precision: str, numel: int, role: str, init: torch.Tensor | None = None) -> MomentStore:
-    """Allocate a moment store. ``role`` is ``'m'`` or ``'v'`` (picks the FP8 format)."""
+    """Allocate a moment store. ``role`` is ``'m'`` or ``'v'`` (picks the FP8 format / int4 table)."""
     precision = canonical_precision(precision)
     if precision == "fp32":
         return FP32Store(numel, init)
     if precision == "bf16":
         return BF16Store(numel, init)
+    if precision == "int4":
+        return Int4Store(numel, role, init)
     return FP8Store(numel, role, init)
 
 
@@ -569,6 +701,31 @@ def store_from_state_dict(state: dict[str, Any], numel: int, role: str) -> Momen
         store.scale.copy_(_checked(state.get("scale"), store.scale.numel(), "FP8 scales"))
         if saved_role != role:  # decode with the format it was written in, store in the one this moment uses
             store = FP8Store(numel, role, init=store.to_fp32())
+        return store
+    if precision == "int4":
+        saved_role, block = state.get("role", role), state.get("block")
+        if saved_role not in ("m", "v"):
+            raise ValueError(f"checkpoint int4 store has unknown role {saved_role!r}")
+        if not isinstance(block, int) or isinstance(block, bool) or not 0 < block <= 1 << 20 or block % 2:
+            raise ValueError(f"checkpoint int4 store has invalid block size {block!r}")
+        levels = state.get("levels")
+        if not isinstance(levels, torch.Tensor) or levels.shape != (16,) or not torch.isfinite(levels).all() \
+                or not bool((levels[1:] > levels[:-1]).all()):
+            raise ValueError("checkpoint int4 store has no valid level table")
+        store = Int4Store(numel, saved_role, block=block)
+        q = _checked(state.get("q"), store.q.numel(), "int4 codes")
+        if q.dtype != torch.uint8:
+            raise ValueError("checkpoint int4 codes must be uint8")
+        store.q.copy_(q)
+        store.scale.copy_(_checked(state.get("scale"), store.scale.numel(), "int4 scales"))
+        ours = INT4_LEVELS[saved_role][0]
+        if saved_role != role or not torch.equal(levels.to(torch.float32), ours):
+            # Decode with the table it was written with, store in this moment's.
+            nb = store.scale.numel()
+            x = levels.to(torch.float32)[store._codes(0, nb)].view(nb, block).mul_(store.scale[:, None])
+            if saved_role == "v":
+                x.square_()
+            store = Int4Store(numel, role, init=x.view(-1)[:numel], block=block)
         return store
     store = make_store(precision, numel, role)
     store.data.copy_(_checked(state.get("data"), numel, f"{precision} moments"))

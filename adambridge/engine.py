@@ -105,6 +105,12 @@ _CHUNK = 1 << 24
 _REGISTER_MIN = 1 << 20
 
 
+def _moment_bytes(codes: torch.Tensor, elements: int) -> int:
+    """Byte offset of element ``elements`` in a moment's native buffer (int4 packs two elements per byte;
+    ``elements`` is a multiple of the block size there, so it is even)."""
+    return elements // 2 if codes.dtype == torch.uint8 else codes.element_size() * elements
+
+
 class _PinnedBuffers:
     """Page-locked host buffers of exactly the requested size.
 
@@ -918,7 +924,7 @@ class UpdateEngine:
         sub = native.Segment(
             p=seg.p + (2 if seg.p_dtype == native.DT_F24 else 4) * lo, p_lo=seg.p_lo + lo if seg.p_lo else None,
             g=task.grad.data_ptr() + task.grad.element_size() * (lo - task.base),
-            m=seg.m + m.element_size() * lo, v=seg.v + v.element_size() * lo if v is not None else None,
+            m=seg.m + _moment_bytes(m, lo), v=seg.v + _moment_bytes(v, lo) if v is not None else None,
             m_scale=seg.m_scale + 4 * (lo // FP8_BLOCK) if seg.m_scale else None,
             v_scale=seg.v_scale + 4 * (lo // FP8_BLOCK) if seg.v_scale else None,
             out=out,

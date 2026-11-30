@@ -132,7 +132,7 @@ def test_native_fp8_matches_torch_fp8(stochastic, out_dtype):
 
 @pytest.mark.parametrize("backend", ["torch"] + (["native"] if NATIVE else []))
 @pytest.mark.parametrize("master_prec", ["fp32", "fp24"])
-@pytest.mark.parametrize("prec", ["fp32", "bf16", "fp8"])
+@pytest.mark.parametrize("prec", ["fp32", "bf16", "fp8", "int4"])
 def test_results_independent_of_thread_count(backend, prec, master_prec):
     """Including stochastic rounding: RNG streams are keyed by element/chunk, not thread."""
     c = StepCoefficients.for_step(1e-3, 0.9, 0.999, 1e-8, 0.01, 2)

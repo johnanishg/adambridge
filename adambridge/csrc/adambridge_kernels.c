@@ -16,8 +16,9 @@
  * This is the exact operation order of torch.optim.AdamW (decoupled weight
  * decay applied before the moment step, eps added after bias correction).
  *
- * Moments are stored as FP32, BF16, or FP8 (E4M3 m and E5M2 sqrt(v) with a
- * scale per 128-element block). adambridge_multi_step updates many tensors in one
+ * Moments are stored as FP32, BF16, FP8 (E4M3 m and E5M2 sqrt(v) with a
+ * scale per 128-element block) or 4-bit codes into a 16-level table (m and
+ * sqrt(v), same blocks; see the Q4 section). adambridge_multi_step updates many tensors in one
  * call on a persistent native thread pool, so per-tensor cost from Python is
  * a pointer in an array rather than a thread hand-off.
  *
@@ -68,9 +69,9 @@
 #  include <arm_neon.h>
 #endif
 
-#define ADAMBRIDGE_ABI_VERSION 5
+#define ADAMBRIDGE_ABI_VERSION 6
 
-enum { DT_NONE = 0, DT_F32 = 1, DT_BF16 = 2, DT_FP8 = 3, DT_F24 = 4 };
+enum { DT_NONE = 0, DT_F32 = 1, DT_BF16 = 2, DT_FP8 = 3, DT_F24 = 4, DT_Q4 = 5 };
 enum { SIMD_SCALAR = 0, SIMD_AVX2 = 1, SIMD_AVX512 = 2, SIMD_NEON = 3 };
 enum { ALGO_ADAMW = 0, ALGO_LION = 1 };
 
@@ -704,11 +705,13 @@ static int g_active = -1;
 static volatile int32_t g_ready = 0;
 
 static void build_fp8_luts(void);
+static void build_q4_tables(void);
 
 static void ensure_init(void)
 {
     if (ax_load(&g_ready)) return;
     build_fp8_luts();   /* concurrent first calls compute identical tables */
+    build_q4_tables();
     g_detected = detect_simd();
     g_active = g_detected;
     ax_store(&g_ready, 1);
@@ -748,9 +751,9 @@ typedef struct adambridge_segment {
     void* p;                 /* master weights: FP32 values, or the FP24 hi plane (uint16) when p_dtype is DT_F24 */
     uint8_t* p_lo;           /* FP24 only: the lo plane (one byte per element); NULL for FP32 */
     const void* g;           /* gradient (g_dtype) */
-    void* m;                 /* first moment (mv_dtype; FP8: E4M3 codes) */
-    void* v;                 /* second moment (mv_dtype; FP8: E5M2 codes of sqrt(v)) */
-    float* m_scale;          /* FP8 only: one scale per 128 elements */
+    void* m;                 /* first moment (mv_dtype; FP8: E4M3 codes; Q4: 4-bit codes, two per byte) */
+    void* v;                 /* second moment (mv_dtype; FP8: E5M2 codes of sqrt(v); Q4: codes of sqrt(v)) */
+    float* m_scale;          /* FP8 and Q4 only: one scale per 128 elements */
     float* v_scale;
     void* out;               /* optional copy of p in out_dtype (write-back buffer) */
     const adambridge_group* group;
@@ -759,7 +762,7 @@ typedef struct adambridge_segment {
     uint64_t index;          /* parameter index, selects the rounding stream */
     int64_t offset;          /* element offset of p[0] within the parameter: a chunk of a tensor
                                 draws the same rounding bits as the whole tensor would
-                                (a multiple of 128 for FP8 moments, whose scales are per block) */
+                                (a multiple of 128 for FP8 and Q4 moments, whose scales are per block) */
     int32_t g_dtype;
     int32_t mv_dtype;
     int32_t out_dtype;
@@ -1091,6 +1094,213 @@ static void fp8_dispatch(const adambridge_segment* s, const adambridge_hparams* 
 }
 
 /* ------------------------------------------------------------------------- */
+/* 4-bit moments (DT_Q4)                                                     */
+/*                                                                           */
+/* Two codes per byte (element 2k in the low nibble), one FP32 scale per     */
+/* 128-element block (the block's absmax; 0 for an all-zero block, which     */
+/* then decodes to exactly 0). A code indexes 16 evenly spaced levels in     */
+/* [-1, 1] (m) or (0, 1] (sqrt(v)); the levels come from Python              */
+/* (adambridge.precision, set with adambridge_set_int4_tables), so both      */
+/* implementations use the same numbers. Encoding clamps to the levels'      */
+/* range, computes t = (y - L0) / step, and picks level floor(t) + 1 with    */
+/* probability t - floor(t) (stochastic rounding) or when that is >= 1/2     */
+/* (nearest). Even spacing makes this a subtraction and a multiply, where a  */
+/* general table needed 15 compares and two lookups per value (2026-11-13:   */
+/* that made 7B steps 13% slower than with FP8 moments). Layout and          */
+/* arithmetic match adambridge.precision.Int4Store bit for bit.              */
+/* ------------------------------------------------------------------------- */
+
+#define Q4_BLOCK 128   /* == FP8_BLOCK: chunk and offset alignment are shared */
+
+static float g_q4_lv[2][16];   /* [0]: m, [1]: sqrt(v) */
+static float g_q4_istep[2];    /* 1 / (lv[1] - lv[0]) */
+
+/* Sorted, within [-1, 1], ending at 1, and evenly spaced (to float precision). */
+static int q4_levels_ok(const float* lv)
+{
+    if (!(lv[0] >= -1.0f) || lv[15] != 1.0f) return 0;
+    const double step = ((double)lv[15] - lv[0]) / 15.0;
+    if (!(step > 0.0)) return 0;
+    for (int i = 0; i < 16; ++i)
+        if (!(fabs((double)lv[i] - (lv[0] + step * i)) <= 1e-6)) return 0;
+    return 1;
+}
+
+static void set_q4_levels(int t, const float* lv)
+{
+    memcpy(g_q4_lv[t], lv, sizeof g_q4_lv[t]);
+    g_q4_istep[t] = 1.0f / (lv[1] - lv[0]);
+}
+
+/* The defaults (overwritten by Python at load): m on (2k - 15) / 15, sqrt(v) on (k + 1) / 16; no zero level. */
+static void build_q4_tables(void)
+{
+    float m[16], v[16];
+    for (int i = 0; i < 16; ++i) {
+        m[i] = (float)(2 * i - 15) / 15.0f;
+        v[i] = (float)(i + 1) / 16.0f;
+    }
+    set_q4_levels(0, m);
+    set_q4_levels(1, v);
+}
+
+static inline void q4_decode_block(const uint8_t* q, const float* lv, float s, int sq, float* t, int nb)
+{
+    for (int k = 0; k < nb; ++k) {
+        const float u = lv[(q[k >> 1] >> ((k & 1) * 4)) & 15u] * s;
+        t[k] = sq ? u * u : u;
+    }
+}
+
+static inline uint32_t q4_encode(float y, const float* lv, float istep, int sr, uint32_t r)
+{
+    y = y > lv[0] ? y : lv[0];       /* NaN -> lv[0] */
+    y = y < lv[15] ? y : lv[15];
+    const float t = (y - lv[0]) * istep;              /* >= 0 */
+    int32_t idx = (int32_t)t;                          /* floor */
+    idx = idx < 14 ? idx : 14;                         /* t = 15 (or a hair above): level 14 + a full step */
+    const float frac = t - (float)idx;
+    const uint32_t up = sr ? (float)(r >> 8) * 5.9604644775390625e-08f < frac : frac >= 0.5f;  /* 2^-24 */
+    return (uint32_t)idx + up;
+}
+
+/* Codes for t[0..nb) / (sc > 0 ? sc : 1), two per byte; the rest of the block's bytes are zeroed. */
+static inline void q4_encode_block(const float* t, float sc, const float* lv, float istep, int sr,
+                                   uint32_t idx0, uint32_t seed, uint8_t* q, int nb)
+{
+    const float d = sc > 0.0f ? sc : 1.0f;
+    for (int k = 0; k < nb; k += 2) {
+        const uint32_t c0 = q4_encode(t[k] / d, lv, istep, sr, hash32((idx0 + (uint32_t)k) ^ seed));
+        const uint32_t c1 = k + 1 < nb ? q4_encode(t[k + 1] / d, lv, istep, sr, hash32((idx0 + (uint32_t)k + 1u) ^ seed)) : 0u;
+        q[k >> 1] = (uint8_t)(c0 | (c1 << 4));
+    }
+    for (int k = (nb + 1) >> 1; k < Q4_BLOCK / 2; ++k) q[k] = 0;
+}
+
+#if defined(ADAMBRIDGE_X86)
+ADAMBRIDGE_TARGET("avx2,fma")
+static inline void q4_decode_block_avx2(const uint8_t* q, const float* lv, float s, int sq, float* t, int nb)
+{
+    const __m256 vs = _mm256_set1_ps(s);
+    const __m128i dup = _mm_setr_epi8(0, 0, 1, 1, 2, 2, 3, 3, -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m256i shift = _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4), nib = _mm256_set1_epi32(15);
+    int k = 0;
+    for (; k + 8 <= nb; k += 8) {
+        int32_t four;
+        memcpy(&four, q + (k >> 1), 4);
+        const __m256i b = _mm256_cvtepu8_epi32(_mm_shuffle_epi8(_mm_cvtsi32_si128(four), dup));
+        const __m256i c = _mm256_and_si256(_mm256_srlv_epi32(b, shift), nib);
+        __m256 u = _mm256_mul_ps(_mm256_i32gather_ps(lv, c, 4), vs);
+        if (sq) u = _mm256_mul_ps(u, u);
+        _mm256_storeu_ps(t + k, u);
+    }
+    for (; k < nb; ++k) {
+        const float u = lv[(q[k >> 1] >> ((k & 1) * 4)) & 15u] * s;
+        t[k] = sq ? u * u : u;
+    }
+}
+
+/* q4_encode on 8 lanes: the same float operations. */
+ADAMBRIDGE_TARGET("avx2,fma")
+static inline __m256i q4_encode_avx2(__m256 y, const float* lv, float istep, int sr, __m256i r)
+{
+    const __m256 lo = _mm256_set1_ps(lv[0]);
+    y = _mm256_max_ps(y, lo);                       /* y > lv0 ? y : lv0 (a NaN y gives lv0) */
+    y = _mm256_min_ps(y, _mm256_set1_ps(lv[15]));  /* y < lv15 ? y : lv15 */
+    const __m256 t = _mm256_mul_ps(_mm256_sub_ps(y, lo), _mm256_set1_ps(istep));
+    const __m256i idx = _mm256_min_epi32(_mm256_cvttps_epi32(t), _mm256_set1_epi32(14));
+    const __m256 frac = _mm256_sub_ps(t, _mm256_cvtepi32_ps(idx));
+    const __m256 up = sr ? _mm256_cmp_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(r, 8)),
+                                                       _mm256_set1_ps(5.9604644775390625e-08f)), frac, _CMP_LT_OQ)
+                         : _mm256_cmp_ps(frac, _mm256_set1_ps(0.5f), _CMP_GE_OQ);
+    return _mm256_sub_epi32(idx, _mm256_castps_si256(up));
+}
+
+ADAMBRIDGE_TARGET("avx2,fma")
+static inline void q4_encode_block_avx2(const float* t, float sc, const float* lv, float istep, int sr,
+                                        uint32_t idx0, uint32_t seed, uint8_t* q, int nb)
+{
+    const float d = sc > 0.0f ? sc : 1.0f;
+    const __m256 vd = _mm256_set1_ps(d);
+    const __m256i lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), vseed = _mm256_set1_epi32((int)seed);
+    AX_ALIGN64 int32_t c[8];
+    int k = 0;
+    for (; k + 8 <= nb; k += 8) {
+        __m256i r = _mm256_setzero_si256();
+        if (sr) r = avx2_hash(_mm256_xor_si256(_mm256_add_epi32(_mm256_set1_epi32((int)(idx0 + (uint32_t)k)), lane), vseed));
+        _mm256_store_si256((__m256i*)c, q4_encode_avx2(_mm256_div_ps(_mm256_loadu_ps(t + k), vd), lv, istep, sr, r));
+        for (int j = 0; j < 4; ++j) q[(k >> 1) + j] = (uint8_t)(c[2 * j] | (c[2 * j + 1] << 4));
+    }
+    for (; k < nb; k += 2) {  /* k is even here */
+        const uint32_t c0 = q4_encode(t[k] / d, lv, istep, sr, hash32((idx0 + (uint32_t)k) ^ seed));
+        const uint32_t c1 = k + 1 < nb ? q4_encode(t[k + 1] / d, lv, istep, sr, hash32((idx0 + (uint32_t)k + 1u) ^ seed)) : 0u;
+        q[k >> 1] = (uint8_t)(c0 | (c1 << 4));
+    }
+    for (k = (nb + 1) >> 1; k < Q4_BLOCK / 2; ++k) q[k] = 0;
+}
+#endif
+
+/* One segment range [lo, hi), as FP8_RANGE_BODY: decode, update, take sqrt(v) and the maxima, re-encode. */
+#define Q4_RANGE_BODY(FUSED, BLK)                                                                \
+{                                                                                                \
+    AX_ALIGN64 float mt[Q4_BLOCK];                                                               \
+    AX_ALIGN64 float vt[Q4_BLOCK];                                                               \
+    uint8_t* mq = (uint8_t*)s->m;                                                                \
+    uint8_t* vq = (uint8_t*)s->v;                                                                \
+    const uint32_t s_m = h->seed, s_v = seed_v_of(h->seed);                                      \
+    const int sr = h->stochastic, pt = master_type(s);                                           \
+    for (int64_t b0 = lo; b0 < hi; b0 += Q4_BLOCK) {                                            \
+        const int nb = (int)(hi - b0 < Q4_BLOCK ? hi - b0 : Q4_BLOCK);                           \
+        const int64_t blk = b0 / Q4_BLOCK;                                                       \
+        q4_decode_block##BLK(mq + b0 / 2, g_q4_lv[0], s->m_scale[blk], 0, mt, nb);              \
+        q4_decode_block##BLK(vq + b0 / 2, g_q4_lv[1], s->v_scale[blk], 1, vt, nb);              \
+        FUSED(padv(s->p, pt, b0), ladv(s->p_lo, b0), pt, cadv(s->g, s->g_dtype, b0), s->g_dtype, \
+              mt, vt, DT_F32, adv(s->out, s->out_dtype, b0), s->out_dtype, nb,                  \
+              (uint64_t)(s->offset + b0), h);                                                    \
+        float am, au;                                                                            \
+        fp8_absmax_block##BLK(mt, vt, nb, &am, &au);                                             \
+        q4_encode_block##BLK(mt, am, g_q4_lv[0], g_q4_istep[0], sr, (uint32_t)(s->offset + b0), s_m, \
+                             mq + b0 / 2, nb);                                                   \
+        q4_encode_block##BLK(vt, au, g_q4_lv[1], g_q4_istep[1], sr, (uint32_t)(s->offset + b0), s_v, \
+                             vq + b0 / 2, nb);                                                   \
+        s->m_scale[blk] = am;                                                                    \
+        s->v_scale[blk] = au;                                                                    \
+    }                                                                                            \
+}
+
+static void q4_range_scalar(const adambridge_segment* s, const adambridge_hparams* h, int64_t lo, int64_t hi)
+Q4_RANGE_BODY(fused_scalar, )
+
+#if defined(ADAMBRIDGE_X86)
+ADAMBRIDGE_TARGET("avx2,fma")
+static void q4_range_avx2(const adambridge_segment* s, const adambridge_hparams* h, int64_t lo, int64_t hi)
+Q4_RANGE_BODY(fused_avx2, _avx2)
+
+ADAMBRIDGE_TARGET(ADAMBRIDGE_AVX512)
+static void q4_range_avx512(const adambridge_segment* s, const adambridge_hparams* h, int64_t lo, int64_t hi)
+Q4_RANGE_BODY(fused_avx512, )
+#endif
+
+#if defined(ADAMBRIDGE_NEON)
+static void q4_range_neon(const adambridge_segment* s, const adambridge_hparams* h, int64_t lo, int64_t hi)
+Q4_RANGE_BODY(fused_neon, )
+#endif
+
+static void q4_dispatch(const adambridge_segment* s, const adambridge_hparams* h, int64_t lo, int64_t hi)
+{
+    switch (g_active) {
+#if defined(ADAMBRIDGE_X86)
+    case SIMD_AVX512: q4_range_avx512(s, h, lo, hi); break;
+    case SIMD_AVX2:   q4_range_avx2(s, h, lo, hi); break;
+#endif
+#if defined(ADAMBRIDGE_NEON)
+    case SIMD_NEON:   q4_range_neon(s, h, lo, hi); break;
+#endif
+    default:          q4_range_scalar(s, h, lo, hi); break;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* Lion (Chen et al., 2023, "Symbolic Discovery of Optimization Algorithms") */
 /*                                                                           */
 /*   c = b1 * m + (1 - b1) * g                                               */
@@ -1265,6 +1475,25 @@ static void lion_fp8_range(const adambridge_segment* s, const adambridge_hparams
     }
 }
 
+/* Lion with 4-bit m: the AdamW first moment's layout, table and rounding stream. */
+static void lion_q4_range(const adambridge_segment* s, const adambridge_hparams* h, int64_t lo, int64_t hi)
+{
+    AX_ALIGN64 float mt[Q4_BLOCK];
+    uint8_t* mq = (uint8_t*)s->m;
+    const int sr = h->stochastic, pt = master_type(s);
+    for (int64_t b0 = lo; b0 < hi; b0 += Q4_BLOCK) {
+        const int nb = (int)(hi - b0 < Q4_BLOCK ? hi - b0 : Q4_BLOCK);
+        const int64_t blk = b0 / Q4_BLOCK;
+        q4_decode_block(mq + b0 / 2, g_q4_lv[0], s->m_scale[blk], 0, mt, nb);
+        lion_dispatch(padv(s->p, pt, b0), ladv(s->p_lo, b0), pt, cadv(s->g, s->g_dtype, b0), s->g_dtype, mt, DT_F32,
+                      adv(s->out, s->out_dtype, b0), s->out_dtype, nb, (uint64_t)(s->offset + b0), h);
+        float am = 0.0f;
+        for (int k = 0; k < nb; ++k) { const float a = fabsf(mt[k]); am = a > am ? a : am; }
+        q4_encode_block(mt, am, g_q4_lv[0], g_q4_istep[0], sr, (uint32_t)(s->offset + b0), h->seed, mq + b0 / 2, nb);
+        s->m_scale[blk] = am;
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Work items and the thread pool                                            */
 /* ------------------------------------------------------------------------- */
@@ -1288,6 +1517,7 @@ static void run_item(const ax_item* it)
     const int pt = master_type(s);
     if (s->algorithm == ALGO_LION) {
         if (s->mv_dtype == DT_FP8) lion_fp8_range(s, it->h, lo, it->hi);
+        else if (s->mv_dtype == DT_Q4) lion_q4_range(s, it->h, lo, it->hi);
         else lion_dispatch(padv(s->p, pt, lo), ladv(s->p_lo, lo), pt, cadv(s->g, s->g_dtype, lo), s->g_dtype,
                            adv(s->m, s->mv_dtype, lo), s->mv_dtype, adv(s->out, s->out_dtype, lo), s->out_dtype,
                            it->hi - lo, (uint64_t)(s->offset + lo), it->h);
@@ -1295,6 +1525,10 @@ static void run_item(const ax_item* it)
     }
     if (s->mv_dtype == DT_FP8) {
         fp8_dispatch(s, it->h, lo, it->hi);
+        return;
+    }
+    if (s->mv_dtype == DT_Q4) {
+        q4_dispatch(s, it->h, lo, it->hi);
         return;
     }
     fused_dispatch(padv(s->p, pt, lo), ladv(s->p_lo, lo), pt, cadv(s->g, s->g_dtype, lo), s->g_dtype,
@@ -1492,6 +1726,18 @@ ADAMBRIDGE_API void adambridge_pool_set_spin(void* pool, int32_t spin) { if (poo
 
 ADAMBRIDGE_API int adambridge_abi_version(void) { return ADAMBRIDGE_ABI_VERSION; }
 
+/* The 4-bit moment levels: 16 evenly spaced values ending at 1 for m, and for sqrt(v) (all > 0). Call before any
+ * update that uses them (Python does at load). Returns 0, or -1 for malformed levels (nothing changes). */
+ADAMBRIDGE_API int adambridge_set_int4_tables(const float* m_levels, const float* v_levels)
+{
+    if (!m_levels || !v_levels) return -1;
+    if (!q4_levels_ok(m_levels) || !q4_levels_ok(v_levels) || !(v_levels[0] > 0.0f)) return -1;
+    ensure_init();
+    set_q4_levels(0, m_levels);
+    set_q4_levels(1, v_levels);
+    return 0;
+}
+
 ADAMBRIDGE_API int adambridge_detected_simd_level(void) { ensure_init(); return g_detected; }
 
 ADAMBRIDGE_API int adambridge_simd_level(void) { ensure_init(); return g_active; }
@@ -1543,12 +1789,13 @@ static int check_segment(const adambridge_segment* s, int need_group)
     if (s->p_dtype != DT_NONE && s->p_dtype != DT_F32 && s->p_dtype != DT_F24) return -13;
     if (!s->p || !s->g || !s->m || (!lion && !s->v) || (s->p_dtype == DT_F24 && !s->p_lo)) return -2;
     if (s->g_dtype != DT_F32 && s->g_dtype != DT_BF16) return -3;
-    if (s->mv_dtype != DT_F32 && s->mv_dtype != DT_BF16 && s->mv_dtype != DT_FP8) return -4;
+    if (s->mv_dtype != DT_F32 && s->mv_dtype != DT_BF16 && s->mv_dtype != DT_FP8 && s->mv_dtype != DT_Q4) return -4;
     if (s->out_dtype != DT_NONE && s->out_dtype != DT_F32 && s->out_dtype != DT_BF16) return -5;
     if (s->out_dtype != DT_NONE && !s->out) return -6;
-    if (s->mv_dtype == DT_FP8 && (!s->m_scale || (!lion && !s->v_scale))) return -7;
+    const int blocked = s->mv_dtype == DT_FP8 || s->mv_dtype == DT_Q4;
+    if (blocked && (!s->m_scale || (!lion && !s->v_scale))) return -7;
     if (need_group && !s->group) return -8;
-    if (s->offset < 0 || (s->mv_dtype == DT_FP8 && s->offset % FP8_BLOCK)) return -11;
+    if (s->offset < 0 || (blocked && s->offset % FP8_BLOCK)) return -11;
     return 0;
 }
 

@@ -10,7 +10,7 @@ live on the (NUMA-local) host.
 import adambridge
 
 opt = adambridge.AdamBridge(model.parameters(), lr=1e-4, weight_decay=0.01,
-                            precision="bf16_moments")   # 'fp32' | 'bf16' | 'fp8'
+                            precision="bf16_moments")   # 'fp32' | 'bf16' | 'fp8' | 'int4'
 opt.attach_hooks(model)                                 # layer-wise async updates
 
 for x, y in loader:
@@ -31,6 +31,9 @@ Also in the box:
   (8 host bytes per parameter with FP32 state instead of 12; see [LionBridge](#lionbridge)).
 * **torch.compile**: works in every mode, including CUDA graphs and compiled autograd (see
   [torch.compile](#torchcompile)).
+* **4-bit moments** (`precision="int4"`): ~4.06 host bytes per parameter with `master_precision="fp24"`,
+  at reference quality in the arena; the largest model trained on the 24 GB test laptop goes from 8.02B to 9.56B
+  parameters (see [Fine-tuning a 7B model](#fine-tuning-a-7b-model-on-a-24-gb-gpu)).
 
 ## Measured results
 
@@ -89,8 +92,8 @@ whole WikiText-2 validation split (start: 2.868).
 
 The table below is printed by `python benchmarks/readme_claims.py <report>.json` from an `adambridge-lab`
 arena report, so it never says more than the lab measured. Arena report
-`20261112-172201-adambridge-evaluation-complete-everything-2026-11-12-17-22.json` (generated 2026-11-12
-17:22): 100 optimizer steps of 8 × 512 tokens on WikiText-2 per run, activation checkpointing on for every
+`20261130-110824-adambridge-evaluation-arena-big-models-against-the-big-libra-r.json` (generated 2026-11-30
+11:10): 100 optimizer steps of 8 × 512 tokens on WikiText-2 per run, activation checkpointing on for every
 library, every library's loss computed with `causal_lm_loss` (no full logits tensor for anyone), NVIDIA GeForce
 RTX 5090 Laptop GPU (24 GiB) with 43 GiB of host memory (WSL 2). Each cell is the library's fastest configuration
 at reference quality (the same final validation loss as the reference, within the run-to-run noise); a dash means
@@ -100,20 +103,28 @@ every library trains the same model with the same batches.
 
 | model | adambridge | DeepSpeed | torchao | bitsandbytes | PyTorch | adambridge vs DeepSpeed |
 |---|---:|---:|---:|---:|---:|---:|
-| Qwen2.5-0.5B (0.5B) | 11,784 tokens/s | 5,541 tokens/s | 6,770 tokens/s | 10,640 tokens/s | 11,623 tokens/s | +113% |
-| Qwen2.5-1.5B (1.5B) | 4,829 tokens/s | 2,192 tokens/s | 2,680 tokens/s | 4,341 tokens/s | – | +120% |
-| Qwen2.5-3B (3.1B) | 2,782 tokens/s | – | – | – | – | only adambridge trains it |
-| Qwen2.5-7B (7.6B) | 1,122 tokens/s (not judged) | – | – | – | – | no reference fits |
+| Qwen2.5-0.5B (0.5B) | 12,754 tokens/s | 4,854 tokens/s | 5,904 tokens/s | 8,782 tokens/s | 12,554 tokens/s | +163% |
+| Qwen2.5-1.5B (1.5B) | 5,182 tokens/s | 2,066 tokens/s | 2,441 tokens/s | 4,688 tokens/s | – | +151% |
+| Qwen2.5-3B (3.1B) | 2,868 tokens/s | – | – | – | – | only adambridge trains it |
+| Qwen2.5-7B (7.6B) | 1,181 tokens/s (not judged) | – | – | – | – | no reference fits |
 
-At 0.5B the fastest adambridge configuration (`gpu_state_budget="auto"`) ties all-GPU PyTorch (11,623 tokens/s).
-At 7B only adambridge with FP8 moments and an FP24 master fits; nothing else trains it, so there is no reference
-to judge it against (its validation loss falls from 2.112 to 1.967 in 100 steps).
+At 0.5B the fastest adambridge configuration (`gpu_state_budget="auto"`) ties all-GPU PyTorch (12,554 tokens/s).
+At 7B only adambridge with an FP24 master fits, with FP8 moments (1,181 tokens/s, 38.0 GiB host) or 4-bit moments
+(1,157 tokens/s, 30.9 GiB host); nothing else trains it, so there is no reference to judge them against (validation
+loss falls from 2.112 to 1.967 and 1.965 in 100 steps). With gradient accumulation (4 micro-batches of 2)
+adambridge trains 2.05x as many tokens/s as DeepSpeed at 0.5B and at 1.5B (6,335 vs 3,085 and 2,637 vs 1,284).
+
+Where the step time goes: in the fastest configuration that updates on the CPU at reference quality, the optimizer
+step (what the GPU waits for after the backward pass) is 4.5% of the step at 0.5B, 2.1% at 1.5B, 0.3% at 3B and
+0.5% at 7B, where the 1.8 s of CPU updates run behind a 3.45 s forward and backward pass. The rest of the step is
+the GPU's own work, so a faster optimizer could not make training more than ~5% faster at any of these sizes.
 
 Largest model each library trains here (random-initialised Qwen2.5-3B-shaped models with more layers, 3 steps at
 micro-batch 1, bisected to ±8%):
 
 | library | largest model | stopped by |
 |---|---:|---|
+| adambridge · 4-bit moments · FP24 master | 9.56B | GPU memory |
 | adambridge · FP8 moments · FP24 master | 8.02B | host memory |
 | adambridge · FP8 moments | 6.79B | host memory |
 | adambridge · FP8 moments · per-parameter transfer buffers (without the ring) | 4.17B | host memory |
@@ -126,15 +137,21 @@ micro-batch 1, bisected to ±8%):
 | PyTorch AdamW, all on the GPU (BF16 weights + FP32 master) | 1.16B | GPU memory |
 
 Runs whose timing the report flagged (left out above): DeepSpeed ZenFlow (ZeRO-2 + CPU offload, stall-free)
-(Qwen2.5-0.5B): one step took 9 s against a median of 458 ms (the machine slept or stalled). ZenFlow also changed the model's weights before training in every run (its untrained model
-evaluates to a loss of 25 instead of 2.7), so its quality is never at reference level here.
+(Qwen2.5-0.5B): one step took 9 s against a median of 570 ms (the machine slept or stalled). ZenFlow also changed
+the model's weights before training in every run (its untrained model evaluates to a loss of 25 instead of 2.7), so
+its quality is never at reference level here.
+
+With 4-bit moments the largest model is limited by the GPU, not host memory: 120 layers (9.56B) trained, at 38.3 GiB
+of host memory, and 128 layers (10.18B) ran out of GPU memory. The bisection stops within its ±8%; a separate probe
+run on 2026-11-13 (same code) trained 124 layers (9.87B).
 
 ### Fine-tuning a 7B model on a 24 GB GPU
 
 Two things stop a 7.6B-parameter model from training on a 24 GB laptop GPU with 44 GB of host memory: the full
 logits tensor (8 × 512 tokens over a 152k vocabulary is 2.3 GiB in FP32, needed twice), and the host memory of
 the optimizer state (6 bytes per parameter with FP8 moments and an FP32 master: 42.6 GiB). `causal_lm_loss`
-removes the first and `master_precision="fp24"` cuts the second to ~5.06 bytes per parameter (36 GiB):
+removes the first and `master_precision="fp24"` cuts the second to ~5.06 bytes per parameter (36 GiB), or ~4.06
+(29 GiB) with `precision="int4"`:
 
 ```python
 import adambridge
@@ -143,7 +160,7 @@ from transformers import AutoModelForCausalLM
 
 model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-7B", dtype=torch.bfloat16, device_map="cuda")
 model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-opt = adambridge.AdamBridge(model.parameters(), lr=2e-5, weight_decay=0.0, precision="fp8",
+opt = adambridge.AdamBridge(model.parameters(), lr=2e-5, weight_decay=0.0, precision="fp8",   # or "int4"
                             master_precision="fp24").attach_hooks(model)
 
 for ids in batches:                                   # [8, 512] token ids on the GPU
@@ -153,18 +170,27 @@ for ids in batches:                                   # [8, 512] token ids on th
     opt.step_sync()
 ```
 
-In the arena above this trains Qwen2.5-7B at 1,122 tokens/s with 18.2 GiB of GPU memory and 38.0 GiB of host
-memory. Nothing fits at 7B to judge its quality against, so the FP24 master is judged where references exist, against
-the same FP8 moments with an FP32 master (Δ final validation loss vs the reference; ties are within ±0.0020 nats,
-±0.0031 at 3B):
+In the arena above this trains Qwen2.5-7B at 1,181 tokens/s with 18.2 GiB of GPU memory and 38.0 GiB of host
+memory; with `precision="int4"`, at 1,157 tokens/s with 30.9 GiB of host memory. Nothing fits at 7B to judge their
+quality against, so both are judged where references exist, against FP8 moments with an FP32 master (Δ final
+validation loss vs the reference; ties are within ±0.0020 nats, ±0.0033 at 3B):
 
-| model | FP32 master | FP24 master | tokens/s (FP32 → FP24 master) | peak host memory (FP32 → FP24 master) |
-|---|---:|---:|---:|---:|
-| Qwen2.5-0.5B | +0.0004 | +0.0002 | 11,462 → 11,601 | 4.9 → 4.4 GiB |
-| Qwen2.5-1.5B | +0.0002 | +0.0002 | 4,795 → 4,829 | 10.8 → 9.4 GiB |
-| Qwen2.5-3B | +0.0001 | −0.0002 | 2,691 → 2,680 | 19.5 → 16.6 GiB |
+| model | moments · master | Δ val. loss | tokens/s | peak host memory |
+|---|---|---:|---:|---:|
+| Qwen2.5-0.5B | FP8 · FP32 | +0.0004 | 11,861 | 4.9 GiB |
+| | FP8 · FP24 | +0.0002 | 12,042 | 4.4 GiB |
+| | int4 · FP24 | −0.0013 | 11,168 | 4.0 GiB |
+| Qwen2.5-1.5B | FP8 · FP32 | +0.0004 | 5,112 | 10.8 GiB |
+| | FP8 · FP24 | +0.0002 | 5,133 | 9.4 GiB |
+| | int4 · FP24 | −0.0007 | 5,172 | 7.9 GiB |
+| Qwen2.5-3B | FP8 · FP32 | +0.0000 | 2,774 | 19.5 GiB |
+| | FP8 · FP24 | +0.0006 | 2,766 | 16.6 GiB |
+| | int4 · FP24 | −0.0005 | 2,824 | 13.8 GiB |
 
-The FP24 master ties the reference at every size, at the same speed, with 9–15% less host memory.
+All three tie the reference at every size. The FP24 master costs no speed and takes 9–15% off host memory; 4-bit
+moments take another 10–17% (19% at 7B) at the same speed from 1.5B up, and 7% lower throughput at 0.5B.
+In `tests/test_int4.py` 4-bit moments track FP32 moments less closely than FP8 (RMS drift about a quarter of the
+moments' movement, against a tenth), so on a new task compare a short run's validation loss against FP8 moments.
 
 ### Fine-tuning a small LLM (quick preset)
 
@@ -306,8 +332,14 @@ H2D stream, so no device-wide synchronization is needed.
   | `fp32` | FP32 | FP32 | 12 | native |
   | `bf16` | BF16 | BF16 | 8 | native |
   | `fp8` | E4M3, per-128 scale | E5M2 of `sqrt(v)`, per-128 scale | 6.06 | native |
+  | `int4` | 4-bit, per-128 scale | 4-bit `sqrt(v)`, per-128 scale | 5.06 | native |
 
-  With an FP32 master (4 of those bytes); `master_precision="fp24"` takes one byte off every row. Plus the
+  With an FP32 master (4 of those bytes); `master_precision="fp24"` takes one byte off every row.
+  `int4` codes index a 16-level table (two codes per byte): `m` on 16 evenly spaced levels from −1 to 1 times
+  the block's absmax, `sqrt(v)` on 1/16 … 1 of it. Neither table has a zero: a block that is all zero keeps
+  scale 0 and decodes to exactly 0, and a small `sqrt(v)` in a block with large ones rounds up to the lowest
+  level, which makes its step smaller, never larger (4-bit second moments otherwise round to 0 and the step
+  becomes `m/eps`; Li et al., 2023). Every write rounds stochastically between the two levels around the value. Plus the
   transfer buffers: a 512 MB pinned ring per GPU for models above ~128M parameters (one gradient and one
   write-back buffer per parameter below that).
 * **Master weights** (`master_precision=`): FP32, or FP24, the top 24 bits of the FP32 value kept as two
@@ -336,7 +368,7 @@ H2D stream, so no device-wide synchronization is needed.
    adambridge rounds stochastically using a counter-based hash. The native and PyTorch kernels
    use the same hash, so they make the same rounding decisions, and results do not depend
    on the thread split or on chunking.
-2. **FP8 stores `sqrt(v)`, not `v`.** Block-scaled E5M2 `v` flushes to zero for any element
+2. **FP8 and int4 store `sqrt(v)`, not `v`.** Block-scaled E5M2 `v` flushes to zero for any element
    whose gradient is about 2¹⁶× below its block's maximum, while `m` stays non-zero. The
    step then becomes `m/eps` and explodes. Storing the square root doubles the usable range,
    at the cost of a ~1–2% upward bias in `v`.
@@ -383,9 +415,9 @@ These behave exactly as in `torch.optim.AdamW`. They can differ between paramete
 
 | parameter | default | accepted values | meaning and use |
 |---|---|---|---|
-| `precision` | `"fp32"` | `"fp32"` (alias `"float32"`), `"bf16"` (aliases `"bf16_moments"`, `"bfloat16"`), `"fp8"` (alias `"fp8_moments"`); case-insensitive | How the two Adam moments are stored in host RAM: 12, 8 or ~6.06 host bytes per parameter including the FP32 master (see the table in *How it works*). Lower precision uses less RAM and is faster; in the measurements above all three reached reference quality. The master weights are kept in every mode. Can be changed later with `set_precision()`. |
+| `precision` | `"fp32"` | `"fp32"` (alias `"float32"`), `"bf16"` (aliases `"bf16_moments"`, `"bfloat16"`), `"fp8"` (alias `"fp8_moments"`), `"int4"` (alias `"int4_moments"`); case-insensitive | How the two Adam moments are stored in host RAM: 12, 8, ~6.06 or ~5.06 host bytes per parameter including the FP32 master (see the table in *How it works*). Lower precision uses less RAM; in the measurements above all four reached reference quality (bf16 measured in the 0.5B fine-tune only; int4 in the arena at 0.5B, 1.5B and 3B). The master weights are kept in every mode. Can be changed later with `set_precision()`. |
 | `master_precision` | `"fp32"` | `"fp32"`, `"fp24"` | How the master weights are stored. `"fp24"` keeps the top 24 bits of each FP32 value (sign, 8 exponent bits, 15 mantissa bits: relative precision 2^-16) as two planes, 3 bytes per parameter instead of 4, so FP8 moments give ~5.06 host bytes per parameter. Updates are rounded stochastically (to nearest even if `stochastic_rounding=False`), and the BF16 copy sent to the GPU is always the stored value rounded, so GPU weights and master never drift apart. Fine-tuning updates (10⁻⁴ to 10⁻³ of a weight) are far above the 24-bit resolution; the lab's arena judges the quality. FP32 CPU parameters are their own master either way. Checkpoints save the planes and load into either precision. |
-| `stochastic_rounding` | `True` | `True`, `False` | Rounds BF16/FP8 moments up or down at random, in proportion to the remainder, so tiny per-step changes accumulate on average. Has no effect with `precision="fp32"`. Keep it on: without it `v` stops changing once `beta2` is close to 1 (see *Where this deviates…*, item 1). |
+| `stochastic_rounding` | `True` | `True`, `False` | Rounds BF16/FP8/int4 moments up or down at random, in proportion to the remainder, so tiny per-step changes accumulate on average. Has no effect with `precision="fp32"`. Keep it on: without it `v` stops changing once `beta2` is close to 1 (see *Where this deviates…*, item 1). |
 | `seed` | `0` | int | Base seed for stochastic rounding. The same seed gives bit-identical results regardless of thread count or chunking. |
 | `transfer_buffer_mb` | `None` | `None` or int `>= 0` | Pinned host memory per GPU for moving gradients to the host and new weights back. By default each large parameter gets its own pinned buffers (4 bytes per BF16 parameter, for the whole model) unless that would exceed 512 MB; then they all share a 512 MB ring instead, and backward waits briefly whenever the ring is full (which only happens when the CPU update is the bottleneck anyway). For Qwen2.5-7B (7.6B parameters) this saves about 30 GB of host RAM. An int sets the ring size in MB; `0` always uses per-parameter buffers. Delayed updates keep a 2-byte-per-parameter write-back buffer either way (it holds the update until the next step). Results are bit-identical to per-parameter buffers. |
 | `gpu_state_budget` | `None` | `None`, `"auto"`, or bytes `>= 0` | Keep the optimizer state (FP32 master and moments, 12 bytes per parameter) of some parameters on the GPU, updated there by fused AdamW. The parameters chosen are the last to receive their gradients in backward (the embedding, the first blocks): their host update cannot overlap anything, so it is what each step waits for. `"auto"` uses the GPU memory left free after the first step, keeping a margin of 1 GiB or 5%; an int caps it. When the whole model fits, this is all-GPU AdamW; when nothing fits, it is the default offload. AdamW only; checkpoints keep the usual format. |
@@ -494,7 +526,7 @@ opt = adambridge.AdamBridge(model.parameters(), precision="bf16").attach_hooks(m
 ### Auto-tuning (`adambridge.autotune.AutoTuneConfig`)
 
 The tuner first benchmarks thread counts once. Then, if the CPU update takes longer than the
-GPU's backward pass, it steps the moment precision down one level (`fp32` → `bf16` → `fp8`).
+GPU's backward pass, it steps the moment precision down one level (`fp32` → `bf16` → `fp8` → `int4`).
 It keeps the change only if the update actually got faster, and stops at the first decision.
 
 ```python
@@ -526,7 +558,7 @@ opt = adambridge.AdamBridge(model.parameters(), autotune=AutoTuneConfig(min_prec
 | `tune_threads(numel=4194304)` | Benchmarks the native kernel and sets the fastest thread count per device. Returns `{device: {threads: seconds}}`. |
 | `state_dict()` / `load_state_dict(sd)` | Checkpointing. Moments are saved in their stored precision. Loading also accepts `torch.optim.AdamW` checkpoints and converts precision when needed. `state_dict()` applies pending delayed updates first. A `LionBridge` checkpoint has no `exp_avg_sq` and cannot be loaded into `AdamBridge`. |
 | `memory_report()` | Host bytes held, by category: `master`, `moments`, `staging` (transfer buffers) and `total`. |
-| `expected_bytes_per_param()` | Host bytes per parameter for master + moments at the current precisions (AdamW: 12, 8 or ~6.06 with an FP32 master, one less with FP24; Lion: 8, 6 or ~5.03). |
+| `expected_bytes_per_param()` | Host bytes per parameter for master + moments at the current precisions (AdamW: 12, 8, ~6.06 or ~5.06 with an FP32 master, one less with FP24; Lion: 8, 6, ~5.03 or ~4.53). |
 | `master_params()` | The FP32 master copies (`None` for a parameter until its first update; a decoded copy when the master is FP24). |
 | `close()` | Applies pending delayed updates, stops the worker threads and releases pinned memory. Runs automatically (without applying) when the optimizer is garbage-collected. |
 
@@ -587,14 +619,14 @@ tied to adambridge's optimizer: any training loop can use it.
 ## Testing
 
 ```bash
-pytest                          # 195 tests; CUDA tests need a GPU, tests/test_compile.py also Triton
+pytest                          # 219 tests; CUDA tests need a GPU, tests/test_compile.py also Triton
 cc -O2 -pthread -o selftest tests/native/selftest.c -lm && ./selftest   # includes the kernel source
 ```
 
-On the current code (lab report 2026-11-12 17:22): 195 passed on WSL Linux with CUDA and Triton; 186 passed
-and 3 skipped on Windows with CUDA; 109 passed on WSL Linux without a GPU. The C self-test passes with gcc and
-with clang (`zig cc`), under ASan + UBSan and TSan, and as an ARM (NEON) build run under QEMU user-mode
-emulation (`aarch64-linux-gnu-gcc -static`, `qemu-aarch64-static`).
+On the current code (2026-11-30): 219 passed on WSL Linux with CUDA and Triton; 210 passed and 3 skipped on
+Windows with CUDA. The C self-test passes with gcc and with clang (`zig cc`) with no warnings, under ASan + UBSan
+and TSan, and as an ARM (NEON) build run under QEMU user-mode emulation (`aarch64-linux-gnu-gcc -static`,
+`qemu-aarch64-static`).
 
 Results from the 2026-10-28 report:
 
@@ -609,7 +641,8 @@ What the tests check:
   atol 1e-7), in sync and async modes.
 * Parameter groups, schedulers, weight tying, gradient accumulation, gradient clipping, BF16
   params, checkpoint resume, chunked updates, exact-size pinned buffers, and the auto-tuner.
-* The C self-test compares the SIMD paths against scalar code and checks the FP8 codec and
+* The C self-test compares the SIMD paths against scalar code and checks the FP8 and int4 codecs
+  (int4: nearest rounding against a brute-force search, stochastic rounding unbiased) and
   thread-count and chunking invariance; for Lion it requires every SIMD path to be
   bit-identical to scalar code.
 * Delayed updates against AdamW applied one step late (losses and weights), LionBridge against
