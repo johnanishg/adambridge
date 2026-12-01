@@ -494,7 +494,10 @@ def _int4_levels(role: str) -> torch.Tensor:
     Neither has a zero level: an all-zero block is stored with scale 0 (it decodes to exactly 0), and a zero
     element in a block with others rounds stochastically between the two levels around 0 (m, unbiased) or up to
     the lowest level (sqrt(v): the step gets smaller, never larger). Even spacing lets the encoder compute the
-    level index directly. (On a noise-gradient proxy these beat geometric spacings for both moments: 2026-11-13.)"""
+    level index directly. (On a noise-gradient proxy these beat geometric spacings for both moments: 2026-11-13.
+    On real Qwen2.5-0.5B gradients, 2026-12-01, an FP4 (E2M1) grid with zero for m and 2^(-k/3) levels for sqrt(v)
+    cut the update error by a quarter, but the validation loss after 2,000 steps did not change, +0.0015 vs
+    +0.0017 nats, and the kernel was 10% slower, so these stay.)"""
     values = [(2 * k - 15) / 15 for k in range(16)] if role == "m" else [(k + 1) / 16 for k in range(16)]
     return torch.tensor(values, dtype=torch.float32)
 

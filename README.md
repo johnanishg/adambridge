@@ -189,8 +189,25 @@ validation loss vs the reference; ties are within ±0.0020 nats, ±0.0033 at 3B)
 
 All three tie the reference at every size. The FP24 master costs no speed and takes 9–15% off host memory; 4-bit
 moments take another 10–17% (19% at 7B) at the same speed from 1.5B up, and 7% lower throughput at 0.5B.
-In `tests/test_int4.py` 4-bit moments track FP32 moments less closely than FP8 (RMS drift about a quarter of the
-moments' movement, against a tenth), so on a new task compare a short run's validation loss against FP8 moments.
+
+**Over longer runs** (lab report `20261201-073201-adambridge-int4-long-runs-2026-12-01-r.json`): 2,000 steps of
+8 × 512 tokens on WikiText-103, so no sequence repeats (the validation split is WikiText-2's), learning rate 2e-5.
+At 1.5B all-GPU PyTorch does not fit, so the reference there is adambridge with FP32 moments, which is AdamW with
+BF16 weights and an FP32 master. Δ final validation loss vs the reference:
+
+| moments · master | Qwen2.5-0.5B | Qwen2.5-1.5B |
+|---|---:|---:|
+| FP32 · FP32 | +0.0002 | reference |
+| FP8 · FP24 | +0.0008 | +0.0007 |
+| int4 · FP32 | +0.0020 | – |
+| int4 · FP24 | +0.0017 | +0.0010 |
+| tie threshold (the reference's spread across data orders, at least 0.002) | ±0.0020 | ±0.0020 |
+
+At 1.5B, 4-bit and FP8 moments tie the reference and each other. At 0.5B, 4-bit moments end about 0.001 nats
+(0.1% perplexity) behind FP8, at the edge of the tie band; with an FP32 master, just past it. That gap opens in the
+first ~1,000 steps and then stays flat. At a 5× higher learning rate (1e-4, 1,000 steps at 0.5B), 4-bit and FP8
+moments finish together (+0.0124 and +0.0128, where the reference's own data orders differ by 0.011). So use FP8
+moments when host memory allows, and 4-bit moments when the model would not fit otherwise.
 
 ### Fine-tuning a small LLM (quick preset)
 
@@ -415,7 +432,7 @@ These behave exactly as in `torch.optim.AdamW`. They can differ between paramete
 
 | parameter | default | accepted values | meaning and use |
 |---|---|---|---|
-| `precision` | `"fp32"` | `"fp32"` (alias `"float32"`), `"bf16"` (aliases `"bf16_moments"`, `"bfloat16"`), `"fp8"` (alias `"fp8_moments"`), `"int4"` (alias `"int4_moments"`); case-insensitive | How the two Adam moments are stored in host RAM: 12, 8, ~6.06 or ~5.06 host bytes per parameter including the FP32 master (see the table in *How it works*). Lower precision uses less RAM; in the measurements above all four reached reference quality (bf16 measured in the 0.5B fine-tune only; int4 in the arena at 0.5B, 1.5B and 3B). The master weights are kept in every mode. Can be changed later with `set_precision()`. |
+| `precision` | `"fp32"` | `"fp32"` (alias `"float32"`), `"bf16"` (aliases `"bf16_moments"`, `"bfloat16"`), `"fp8"` (alias `"fp8_moments"`), `"int4"` (alias `"int4_moments"`); case-insensitive | How the two Adam moments are stored in host RAM: 12, 8, ~6.06 or ~5.06 host bytes per parameter including the FP32 master (see the table in *How it works*). Lower precision uses less RAM; in the measurements above all four reached reference quality (bf16 measured in the 0.5B fine-tune only; int4 in the arena at 0.5B, 1.5B and 3B and over 2,000 steps at 1.5B, while over 2,000 steps at 0.5B it ends 0.001 nats behind FP8: see *Over longer runs*). The master weights are kept in every mode. Can be changed later with `set_precision()`. |
 | `master_precision` | `"fp32"` | `"fp32"`, `"fp24"` | How the master weights are stored. `"fp24"` keeps the top 24 bits of each FP32 value (sign, 8 exponent bits, 15 mantissa bits: relative precision 2^-16) as two planes, 3 bytes per parameter instead of 4, so FP8 moments give ~5.06 host bytes per parameter. Updates are rounded stochastically (to nearest even if `stochastic_rounding=False`), and the BF16 copy sent to the GPU is always the stored value rounded, so GPU weights and master never drift apart. Fine-tuning updates (10⁻⁴ to 10⁻³ of a weight) are far above the 24-bit resolution; the lab's arena judges the quality. FP32 CPU parameters are their own master either way. Checkpoints save the planes and load into either precision. |
 | `stochastic_rounding` | `True` | `True`, `False` | Rounds BF16/FP8/int4 moments up or down at random, in proportion to the remainder, so tiny per-step changes accumulate on average. Has no effect with `precision="fp32"`. Keep it on: without it `v` stops changing once `beta2` is close to 1 (see *Where this deviates…*, item 1). |
 | `seed` | `0` | int | Base seed for stochastic rounding. The same seed gives bit-identical results regardless of thread count or chunking. |
